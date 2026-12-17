@@ -12,8 +12,13 @@ Two independent entry lanes share one book of at most 5 positions, one entry per
 | Exit | +30% / −18% / 900 slots | +20% / −20% / 150 slots |
 | Max open | 3 | 3 |
 
-P&L for the exits is the position's sell value on the current curve, after 1.25% curve fees and the
-tx fee, against its cost (fees included). Sells go out with max slippage so an exit is never refused.
+Exit P&L uses the remaining position's sell value plus prior net proceeds against the ticket's
+recorded spending (including filled/failed tx fees). Valuation prefers impact-adjusted marks,
+caps output at real SOL reserves, and rounds the latest observed protocol/creator fees separately
+upward (95/30 bps fallback). Landing-slot fees and reserves can still differ two slots later.
+Sells use max slippage, but this does NOT prevent failed transactions or liquidity/cash rejections.
+Exit intent persists across failures; liquidity-limited sells are sliced and the remainder retried.
+With no liquidity the bot must wait for replenishment or the harness's forced close/writeoff.
 The grad lane is checked first, so a deep curve never gets a scalp-sized ticket.
 
 ## Revision log (dev window, `grade-local --driver process`)
@@ -27,7 +32,9 @@ Weaknesses I read from that run:
 1. Both lanes lost most trades to the stop: −12% sits inside the ordinary wobble right after a
    2-slot-latency fill, so good entries got shaken out.
 2. The grad clock (300 slots) cut positions before +30% could arrive.
-3. Scalp tickets are tiny (reserve cap), so the ~1.3%+ round-trip cost eats nearly the whole edge.
+3. Scalp tickets are tiny (reserve cap). Correction from review: 1.25% is per side, not round trip;
+   unchanged-price round-trip loss is about 2.47% plus 0.000210 SOL fixed fees (roughly 2.84–3.94%
+   total at the configured scalp sizes), before latency/adverse movement.
 4. The result leaned on three coins.
 
 What I tried, one change at a time (net PnL):
@@ -63,7 +70,7 @@ What I tried, one change at a time (net PnL):
   is near 0, so the 1% cap allows only dust tickets that cannot clear the 0.01 SOL round-trip guardrail
   or the fixed tx fees; and creator-cluster dumps make it a separate rug-filter problem.
 - **Mean reversion (buy the dip after a dump).** Not tested here. It fights exactly the flow signal both
-  lanes rely on, and with a 1.3%+ round-trip cost it needs large bounces; out of scope for this session.
+  lanes rely on, and with about 2.5% curve-only round-trip cost plus fixed fees it needs large bounces; out of scope for this session.
 - **Mid-curve momentum (6–55 SOL).** Tested as the two band extensions above (6–12 for scalp, 45–55 for
   grad); both lost money, so the gap between the lanes is deliberate.
 - **Pyramiding / adding to winners.** Not used: one entry per coin keeps the per-reply size cap simple
@@ -71,11 +78,21 @@ What I tried, one change at a time (net PnL):
 
 ## Robustness
 
-`grade-local --stress` (20 block-rebuilt copies of the dev window) on the final parameters: median
+Historical `grade-local --stress` BEFORE adversarial-review fixes (not rerun afterward): median
 −0.64 SOL, p10 −2.18, p90 +0.17; 15 of 20 copies lost money; the dev score is above all 20. The dev
 number therefore leans on this window's coins. For comparison on the first 6 copies, the draft
 parameters lost more (sum −2.04, 5/6 losing) than the revision (sum −1.48, 3/6 losing), so the
-revision did not make robustness worse; the fragility belongs to the momentum approach itself.
+revision lost less in that small comparison. Six copies do not establish that tuning did not harm
+robustness or distinguish momentum fragility from overfitting.
+
+## Adversarial-review fixes
+
+See [REVIEW.md](REVIEW.md). Entry/exit thresholds and ticket sizes are unchanged. Corrected exit
+persistence, reserve-backed partial sells, impact-adjusted valuation, observed fee rates/rounding,
+filled tx fee accounting, same-reply cash reservations, and report idempotence. Full-fix dev PnL is
++1.046871754 SOL versus +1.092711011 SOL before review; correctness, not profit optimization.
+Batch-fill lane totals omit any fills resolved only by `finish()` because `done` contains no fills;
+use the grader's net PnL as the final accounting authority.
 
 ## Determinism
 

@@ -134,6 +134,8 @@ interface Ticket {
   /** Slot the buy filled at; -1 while in flight. */
   openedSlot: number;
   selling: boolean;
+  /** Once triggered, keep liquidating even if the signal disappears after a failed sell. */
+  exitReason: 'tp' | 'sl' | 'time' | null;
 }
 
 interface LaneStats {
@@ -150,6 +152,7 @@ interface LaneStats {
 export class TwoLaneTrader {
   readonly cfg: Config;
   readonly tapes = new Map<Pubkey, Tape>();
+  readonly curveFees = new Map<Pubkey, { protocol: bigint; creator: bigint }>();
   readonly tickets = new Map<Pubkey, Ticket>();
   /** Coins that already got their one entry. */
   readonly used = new Set<Pubkey>();
@@ -172,9 +175,12 @@ export class TwoLaneTrader {
     const orders: OrderInput[] = [];
     const maxOrders = state.hello.caps.max_orders_per_batch;
     const txFee = state.txFeeLamports();
-    const curveFeeBps = BigInt(state.hello.fees.protocol_bps_fallback + state.hello.fees.creator_bps_fallback);
+    const fallbackFees = {
+      protocol: BigInt(state.hello.fees.protocol_bps_fallback),
+      creator: BigInt(state.hello.fees.creator_bps_fallback),
+    };
 
-    // Exits first: they free position slots and never compete with entries for the order cap.
+    // Exits get order-cap priority. A slot is not reusable until the account confirms the close.
     for (const [mint, t] of this.tickets) {
       if (orders.length >= maxOrders) break;
       const pos = state.positions.get(mint);
@@ -188,25 +194,47 @@ export class TwoLaneTrader {
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) continue;
       const tokens = pos.token_amount;
-      const gross = (tokens * curve.virtual_quote_reserves) / (curve.virtual_token_reserves + tokens);
-      const value = Number((gross * (10_000n - curveFeeBps)) / 10_000n - txFee);
-      const cost = Number(pos.cost_lamports);
-      const pnl = value / cost - 1;
-      let why: 'tp' | 'sl' | 'time' | null = null;
-      if (pnl >= t.lane.takeProfit) why = 'tp';
-      else if (pnl <= -t.lane.stopLoss) why = 'sl';
-      else if (now - t.openedSlot >= t.lane.maxHoldSlots) why = 'time';
-      if (why === null) continue;
-      const s = this.stats.get(t.lane.name)!;
-      if (why === 'tp') s.exitTp++;
-      else if (why === 'sl') s.exitSl++;
-      else s.exitTime++;
+      // Marks include our cumulative impact. The SDK applies events after marks, so an
+      // active coin's curve may otherwise be overwritten with the unshifted market tape.
+      const mark = batch.marks.find((m) => m.mint === mint && m.slot >= curve.reserves_slot);
+      const vt = mark === undefined ? curve.virtual_token_reserves : BigInt(mark.virtual_token_reserves);
+      const vq = mark === undefined ? curve.virtual_quote_reserves : BigInt(mark.virtual_quote_reserves);
+      const rq = mark === undefined ? curve.real_quote_reserves : BigInt(mark.real_quote_reserves);
+      const raw = (tokens * vq) / (vt + tokens);
+      const gross = raw < rq ? raw : rq;
+      const observedFees = this.curveFees.get(mint);
+      const fees = observedFees !== undefined && observedFees.protocol > 0n ? observedFees : fallbackFees;
+      // The harness rounds each fee up separately, and values at the last trade's bps.
+      const fee = (gross * fees.protocol + 9_999n) / 10_000n;
+      const creatorFee = (gross * fees.creator + 9_999n) / 10_000n;
+      const value = Math.max(0, Number(gross - fee - creatorFee - txFee));
+      const ledger = this.ledger.get(mint)!;
+      const pnl = (value + ledger.received) / ledger.spent - 1;
+      if (t.exitReason === null) {
+        if (pnl >= t.lane.takeProfit) t.exitReason = 'tp';
+        else if (pnl <= -t.lane.stopLoss) t.exitReason = 'sl';
+        else if (now - t.openedSlot >= t.lane.maxHoldSlots) t.exitReason = 'time';
+        if (t.exitReason === null) continue;
+        const s = this.stats.get(t.lane.name)!;
+        if (t.exitReason === 'tp') s.exitTp++;
+        else if (t.exitReason === 'sl') s.exitSl++;
+        else s.exitTime++;
+      }
+      // Slippage cannot bypass the harness's real-reserve check. If liquidity drained,
+      // sell a reserve-backed slice and keep the exit intent for the remaining tokens.
+      let sellTokens = tokens;
+      if (raw > rq) {
+        const backed = (rq * vt) / (vq - rq);
+        sellTokens = backed < tokens ? backed : tokens;
+      }
+      if (sellTokens <= 0n) continue; // No liquidity: wait for replenishment or the harness close.
       t.selling = true;
-      orders.push({ side: 'sell', mint, token_amount: tokens, max_slippage_bps: 10_000 });
+      orders.push({ side: 'sell', mint, token_amount: sellTokens, max_slippage_bps: 10_000 });
     }
 
     // Entries: only coins that traded on this slot can show a fresh signal.
-    let free = Number(state.freeCashLamports() - txFee * 2n);
+    // Reserve fees for this reply's exits as well as one buy; pending fees are already deducted.
+    let free = Number(state.freeCashLamports() - txFee * BigInt(orders.length + 1));
     let committed = state.committedPositionCount();
     for (const mint of active) {
       if (orders.length >= maxOrders || committed >= this.cfg.maxOpenTotal) break;
@@ -223,7 +251,7 @@ export class TwoLaneTrader {
       if (lamports < this.cfg.minOrderSol * LAMPORTS) continue;
       orders.push({ side: 'buy', mint, quote_lamports: BigInt(lamports), max_slippage_bps: lane.buySlippageBps });
       this.used.add(mint);
-      this.tickets.set(mint, { lane, decidedSlot: now, openedSlot: -1, selling: false });
+      this.tickets.set(mint, { lane, decidedSlot: now, openedSlot: -1, selling: false, exitReason: null });
       this.ledger.set(mint, { lane: lane.name, spent: 0, received: 0 });
       this.stats.get(lane.name)!.entries++;
       free -= lamports + Number(txFee);
@@ -234,14 +262,15 @@ export class TwoLaneTrader {
 
   report(): string {
     const lines: string[] = [];
+    const totals = new Map([...this.stats].map(([name, s]) => [name, { ...s }]));
     for (const l of this.ledger.values()) {
       if (l.spent === 0) continue;
-      const s = this.stats.get(l.lane)!;
+      const s = totals.get(l.lane)!;
       s.spent += l.spent;
       s.received += l.received;
       if (l.received > l.spent) s.wins++;
     }
-    for (const [name, s] of this.stats) {
+    for (const [name, s] of totals) {
       const pnl = (s.received - s.spent) / LAMPORTS;
       lines.push(
         `${name}: entries=${s.entries} wins=${s.wins} spent=${(s.spent / LAMPORTS).toFixed(3)} pnl=${pnl.toFixed(4)} ` +
@@ -255,8 +284,9 @@ export class TwoLaneTrader {
     const t = this.tickets.get(f.mint);
     const l = this.ledger.get(f.mint);
     if (f.status === 'filled' && l !== undefined) {
-      if (f.side === 'buy') l.spent += Number(f.quote_lamports);
-      else l.received += Number(f.quote_lamports);
+      // Filled quote amounts include curve fees, but NOT the separately charged tx fee.
+      if (f.side === 'buy') l.spent += Number(f.quote_lamports) + Number(f.tx_fee_lamports);
+      else l.received += Number(f.quote_lamports) - Number(f.tx_fee_lamports);
     }
     if (l !== undefined) {
       // Tx fees of failed orders are a cost too.
@@ -269,8 +299,9 @@ export class TwoLaneTrader {
       return;
     }
     if (f.client_id.startsWith('_complete')) this.stats.get(t.lane.name)!.exitComplete++;
-    // A sell that did not go through is retried on the next batch.
-    if (f.status !== 'filled') t.selling = false;
+    // Failed/rejected sells and successful partial sells retain the exit intent.
+    // Pending orders still prevent duplicate submissions; the account decides when we are flat.
+    t.selling = false;
   }
 
   /** Fold the slot's trades into the tapes; returns the mints that traded, in first-trade order. */
@@ -279,6 +310,7 @@ export class TwoLaneTrader {
     const seen = new Set<Pubkey>();
     for (const e of batch.events) {
       if (e.event !== 'TradeEvent') continue;
+      this.curveFees.set(e.mint, { protocol: BigInt(e.fee_basis_points), creator: BigInt(e.creator_fee_basis_points) });
       let tape = this.tapes.get(e.mint);
       if (tape === undefined) {
         tape = { prints: [], anchor: 0 };

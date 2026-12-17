@@ -38,20 +38,28 @@ The bot runs as `node main.ts` on Node 22.18+. It speaks agent-fun/replay/v2 ove
 
 There are 5 positions at most in total, and one entry per coin for the run. The full revision log and the reasons for the entries I left out are in [STRATEGY.md](STRATEGY.md).
 
-## Dev results (grade-local, commit d6a826c)
+## Dev results (grade-local, adversarial-review bug fixes)
+
+Measured with `--driver process`; both executions and L1 regrade reproduced. See
+[REVIEW.md](REVIEW.md) for the baseline comparison, fixes and remaining risks. These are correctness
+fixes, not a demonstrated profitability improvement; entry parameters are unchanged.
 
 | Metric | Value |
 |---|---|
-| Net PnL | **+1.093 SOL** (return +10.9%) |
-| 90% bootstrap interval | −0.445 … +2.613 SOL |
-| Coins with a ≥ 0.01 SOL round trip | 74 (148 fills, win rate 50%) |
-| Max drawdown | 8.5% |
-| Net PnL at 2x fees | +0.726 SOL |
-| Top 3 coins | 23% of gains; +0.47 SOL without them |
-| Lane split | grad +1.01 SOL (20 entries, 13 TP / 6 SL), scalp +0.10 SOL (56 entries) |
+| Net PnL | **+1.046871754 SOL** (return +10.47%) |
+| 90% bootstrap interval | −0.496735033 … +2.562877114 SOL |
+| Coins with a ≥ 0.01 SOL round trip | 74 (148 fills, win rate 48.65%) |
+| Max drawdown | 8.5386321% |
+| Net PnL at 2x fees | +0.681403306 SOL |
+| Top 3 coins | 24% of gains; +0.43 SOL without them |
+| Rejected / failed orders | 1 / 4 |
 | Determinism | two executions byte-identical (L1 regrade reproduced) |
-| `--stress` (20 rebuilt copies) | median −0.64, p10 −2.18, p90 +0.17 SOL; 15/20 lost money; dev above 20/20 |
+| Historical `--stress`, BEFORE review fixes | median −0.64, p10 −2.18, p90 +0.17 SOL; 15/20 lost money; old dev above 20/20 |
 
-The draft parameters scored +0.44 SOL. The stress run warns that the dev score leans on this window's coins. On the same copies the draft lost more than the revision, so the fragility comes from the momentum approach itself rather than from the tuning. Treat the dev number as optimistic.
+The draft parameters scored +0.44 SOL. The historical stress run warns that the dev score leans on
+this window's coins; it has **not been rerun after these fixes**. A six-copy draft comparison is too
+small to establish that tuning did not worsen overfitting. Treat the dev number as optimistic.
+Neither 20 qualifying coins nor ≤50% drawdown is guaranteed on unseen data. The lane report is a
+batch-fill diagnostic, not final accounting: `done` does not deliver the harness's final flatten fills.
 
 MIT licensed. Nothing in this repository submits to make.fun.
